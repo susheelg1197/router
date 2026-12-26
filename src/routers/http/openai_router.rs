@@ -1,7 +1,10 @@
 //! OpenAI router implementation (reqwest-based)
 
 use crate::config::{CircuitBreakerConfig, DEFAULT_SSE_FORWARD_STALL_TIMEOUT_SECS};
-use crate::core::{CircuitBreaker, CircuitBreakerConfig as CoreCircuitBreakerConfig, CircuitState};
+use crate::core::{
+    CircuitAdmission, CircuitBreaker, CircuitBreakerConfig as CoreCircuitBreakerConfig,
+    CircuitState, ProbeChunk, ProbeLimit,
+};
 use crate::otel_http::{self, ClientRequestOptions};
 use crate::protocols::spec::{
     ChatCompletionRequest, CompletionRequest, GenerateRequest, InferenceGenerateRequest,
@@ -304,7 +307,7 @@ impl super::super::RouterTrait for OpenAIRouter {
             req = req.header("Accept", "text/event-stream");
         }
 
-        let resp = match otel_http::send_client_request(
+        let request = otel_http::send_client_request(
             req,
             headers,
             ClientRequestOptions {
@@ -313,13 +316,27 @@ impl super::super::RouterTrait for OpenAIRouter {
                 route: Some("/v1/chat/completions"),
                 request_phase: Some("inference"),
             },
-        )
-        .await
-        {
+        );
+        let mut admission = Some(admission);
+        let record = |admission: Option<CircuitAdmission>, success| {
+            if let Some(admission) = admission {
+                self.circuit_breaker
+                    .record_admitted_outcome(admission, success);
+            }
+        };
+        let sent = if body.stream {
+            self.circuit_breaker
+                .await_stream_start(&mut admission, request, |admission| {
+                    record(Some(admission), false)
+                })
+                .await
+        } else {
+            request.await
+        };
+        let resp = match sent {
             Ok(r) => r,
             Err(e) => {
-                self.circuit_breaker
-                    .record_admitted_outcome(admission, false);
+                record(admission, false);
                 return (
                     StatusCode::SERVICE_UNAVAILABLE,
                     format!("Failed to contact upstream: {}", e),
@@ -339,8 +356,7 @@ impl super::super::RouterTrait for OpenAIRouter {
             let content_type = resp.headers().get(CONTENT_TYPE).cloned();
             match resp.bytes().await {
                 Ok(body) => {
-                    self.circuit_breaker
-                        .record_admitted_outcome(admission, upstream_ok);
+                    record(admission, upstream_ok);
                     let mut response = Response::new(axum::body::Body::from(body));
                     *response.status_mut() = status;
                     if let Some(ct) = content_type {
@@ -349,8 +365,7 @@ impl super::super::RouterTrait for OpenAIRouter {
                     response
                 }
                 Err(e) => {
-                    self.circuit_breaker
-                        .record_admitted_outcome(admission, false);
+                    record(admission, false);
                     (
                         StatusCode::INTERNAL_SERVER_ERROR,
                         format!("Failed to read response: {}", e),
@@ -361,14 +376,16 @@ impl super::super::RouterTrait for OpenAIRouter {
         } else {
             // A 2xx stream is judged when it ends, not by its status: a
             // stream that hangs or breaks must not close a half-open circuit.
-            // Any other status is the outcome.
-            let mut pending = Some(admission);
+            // Any other status is the outcome. A probe that outlives its limit
+            // is settled then: a success if chunks still arrive, a failure if
+            // none has for that long.
+            let mut pending = admission;
             if !status.is_success() {
-                if let Some(admission) = pending.take() {
-                    self.circuit_breaker
-                        .record_admitted_outcome(admission, upstream_ok);
-                }
+                record(pending.take(), upstream_ok);
             }
+            let mut limit = pending
+                .as_ref()
+                .and_then(|admission| self.circuit_breaker.probe_limit(admission));
             let breaker = self.circuit_breaker.clone();
             // Stream SSE bytes to client, bounded by the same Router-owned queue
             // the rest of the HTTP path uses: an unbounded hand-off lets this task
@@ -391,10 +408,32 @@ impl super::super::RouterTrait for OpenAIRouter {
                         biased;
                         chunk = s.next() => chunk,
                         _ = forward.client_gone() => break None,
+                        _ = std::future::poll_fn(|cx| match limit.as_mut() {
+                            Some(limit) => limit.poll_silent(cx),
+                            None => std::task::Poll::Pending,
+                        }) => {
+                            limit = None;
+                            if let Some(admission) = pending.take() {
+                                breaker.record_admitted_outcome(admission, false);
+                            }
+                            continue;
+                        }
                     };
                     match chunk {
                         None => break Some(true),
                         Some(Ok(bytes)) => {
+                            match limit.as_mut().map(ProbeLimit::on_chunk) {
+                                None | Some(ProbeChunk::Undecided) => {}
+                                Some(settled) => {
+                                    limit = None;
+                                    let admission = pending.take();
+                                    if let (Some(admission), ProbeChunk::Passed) =
+                                        (admission, settled)
+                                    {
+                                        breaker.record_admitted_outcome(admission, true);
+                                    }
+                                }
+                            }
                             if forward.send(bytes).await != super::router::HandOff::Sent {
                                 break None;
                             }

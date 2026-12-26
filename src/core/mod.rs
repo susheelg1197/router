@@ -17,6 +17,7 @@ pub mod worker_registry;
 // Re-export commonly used types at the module level
 pub use circuit_breaker::{
     CircuitAdmission, CircuitBreaker, CircuitBreakerConfig, CircuitBreakerStats, CircuitState,
+    ProbeChunk, ProbeLimit,
 };
 pub use error::{WorkerError, WorkerResult};
 pub use retry::{is_retryable_status, BackoffCalculator, RetryError, RetryExecutor};

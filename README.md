@@ -227,7 +227,13 @@ vllm-router \
   - New requests go to other workers, including those the hash policies (`consistent_hash`, `rendezvous_hash`) would send here. If no other worker can take the request, it gets a retryable 503, counted as `circuit_probe_in_flight` in the request error metric.
   - Requests bound to this worker (session pins, KV-aware bindings, sticky sessions) keep their binding and get the same 503. With retries enabled, the typed request path retries on another worker without moving the binding.
   - Requests placed by agent-aware program scheduling stay on their scheduled worker and get the 503.
-- `HalfOpen` → `Closed` after M consecutive successes (success-threshold); a failure returns it to `Open`. Only the probe counts, not older requests that finish while the circuit is half-open. A streaming probe counts when its stream ends; if the client disconnects first, the next request becomes the probe
+- `HalfOpen` → `Closed` after M consecutive successes (success-threshold); a failure returns it to `Open`. Only the probe counts, not older requests that finish while the circuit is half-open. A streaming probe counts when its stream ends. If the client disconnects first, the next request becomes the probe
+- A streaming probe has a time limit, `--cb-timeout-duration-secs`, counted from its response headers:
+  - It succeeds on the first output that arrives once it has streamed for that long, and fails after that long with no output. It also fails if no response headers arrive within the limit. The client's request goes on either way.
+  - Keep the limit above the longest time to first output. If every probe takes longer than that, the circuit reopens each time and the worker stays out. gRPC prefill progress does not count as output.
+  - If the client stops reading, the next request can become the probe after twice the limit.
+  - A healthy worker that streams answers longer than the limit is back after about success-threshold × `--cb-timeout-duration-secs`.
+  - A non-streaming probe is limited only by `--request-timeout-secs`.
 
 **Retry Policy:** Retries on HTTP status codes 408/429/500/502/503/504, with backoff/jitter between attempts.
 

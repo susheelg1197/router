@@ -3,7 +3,7 @@
 //! This module never selects a fallback worker or creates a Program binding.
 use super::Router;
 use crate::backend::stream_output::OutputFrameConsumer;
-use crate::core::{CircuitAdmission, Worker, WorkerRegistry, WorkerType};
+use crate::core::{CircuitAdmission, ProbeChunk, ProbeLimit, Worker, WorkerRegistry, WorkerType};
 use crate::kv_decision::{KvDecisionStage, KvDecisionTrace};
 use crate::kv_index::observation::{KvRouteAttempt, UnavailableReason};
 use crate::metrics::RouterMetrics;
@@ -18,6 +18,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use std::{
+    future::Future,
     pin::Pin,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -96,11 +97,31 @@ impl Router {
     ) -> Option<StreamProbe> {
         let admission =
             admission.take_if(|admission| status.is_success() && admission.is_probe())?;
+        let limit = worker.circuit_breaker().probe_limit(&admission)?;
         Some(StreamProbe {
             admission,
+            limit,
             worker: worker.clone(),
             registry: self.worker_registry.clone(),
         })
+    }
+
+    /// Wait for the response to a streaming request, for a half-open probe no
+    /// longer than its limit before it counts as a failure; see
+    /// [`CircuitBreaker::await_stream_start`](crate::core::CircuitBreaker::await_stream_start).
+    pub(super) async fn await_stream_start<F: Future>(
+        &self,
+        worker: &Arc<dyn Worker>,
+        admission: &mut Option<CircuitAdmission>,
+        response: F,
+    ) -> F::Output {
+        let fail = |admission| {
+            record_admitted_outcome(worker.as_ref(), &self.worker_registry, admission, false);
+        };
+        worker
+            .circuit_breaker()
+            .await_stream_start(admission, response, fail)
+            .await
     }
 
     /// Admit a request to the worker it was routed to, after `load` (the
@@ -173,14 +194,18 @@ fn record_admitted_outcome(
 
 pub(super) struct StreamProbe {
     admission: CircuitAdmission,
+    limit: ProbeLimit,
     worker: Arc<dyn Worker>,
     registry: Arc<WorkerRegistry>,
 }
 
 /// Worker stream that settles a half-open probe. A clean end is a success; a
-/// read error or a failed gRPC producer is a failure. Dropping it first (the
-/// client left or stopped reading) says nothing about the worker, so it frees
-/// the probe slot with no outcome.
+/// read error or a failed gRPC producer is a failure. A stream that outlives
+/// the [`ProbeLimit`] is settled early: a success if chunks still arrive, a
+/// failure if none has for that long. The client's stream goes on either way.
+/// A client that stops reading for that long leaves the probe undecided.
+/// Dropping it first (the client left or stopped reading) says nothing about
+/// the worker, so it frees the probe slot with no outcome.
 pub(super) struct ProbeStream<S> {
     inner: S,
     probe: Option<StreamProbe>,
@@ -223,9 +248,19 @@ where
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let item = Pin::new(&mut self.inner).poll_next(cx);
-        let clean_end = match &item {
-            Poll::Ready(None) => true,
-            Poll::Ready(Some(Err(_))) => false,
+        let Some(probe) = self.probe.as_mut() else {
+            return item;
+        };
+        // `None`: the stream says nothing about the worker.
+        let success = match &item {
+            Poll::Ready(None) => Some(true),
+            Poll::Ready(Some(Err(_))) => Some(false),
+            Poll::Ready(Some(Ok(_))) => match probe.limit.on_chunk() {
+                ProbeChunk::Undecided => return item,
+                ProbeChunk::Passed => Some(true),
+                ProbeChunk::Unknown => None,
+            },
+            Poll::Pending if probe.limit.poll_silent(cx).is_ready() => Some(false),
             _ => return item,
         };
         if let Some(probe) = self.probe.take() {
@@ -233,12 +268,15 @@ where
                 .grpc_task
                 .as_ref()
                 .is_some_and(|task| task.has_failed());
-            record_admitted_outcome(
-                probe.worker.as_ref(),
-                &probe.registry,
-                probe.admission,
-                clean_end && !grpc_failed,
-            );
+            let success = if grpc_failed { Some(false) } else { success };
+            if let Some(success) = success {
+                record_admitted_outcome(
+                    probe.worker.as_ref(),
+                    &probe.registry,
+                    probe.admission,
+                    success,
+                );
+            }
         }
         item
     }

@@ -62,6 +62,8 @@ impl Router {
             traffic,
             probe,
         } = dispatch;
+        // Only a stream takes the probe over from the caller.
+        let mut probe = probe.filter(|_| is_stream);
         if crate::backend::is_grpc_url(worker_url) {
             // gRPC workers currently support only the chat and completions
             // endpoints. Treat all other routes as client errors so they do not
@@ -101,17 +103,20 @@ impl Router {
             let engine_observer = program_completion
                 .as_ref()
                 .map(|completion| completion.engine_observer());
-            let mut response = self
-                .frontend
-                .dispatch_with_callbacks(
-                    worker_url,
-                    prepared,
-                    on_first_output,
-                    on_progress,
-                    engine_observer,
-                )
-                .await;
-            if let Some((worker, admission)) = probe.filter(|_| is_stream) {
+            let request = self.frontend.dispatch_with_callbacks(
+                worker_url,
+                prepared,
+                on_first_output,
+                on_progress,
+                engine_observer,
+            );
+            let mut response = match probe.as_mut() {
+                Some((worker, admission)) => {
+                    self.await_stream_start(worker, admission, request).await
+                }
+                None => request.await,
+            };
+            if let Some((worker, admission)) = probe {
                 let probe = self.take_stream_probe(worker, response.status(), admission);
                 response = settle_probe_at_grpc_stream_end(response, probe);
             }
@@ -233,7 +238,7 @@ impl Router {
         let stages_on = crate::backend::stages_enabled();
 
         let t_send = Instant::now();
-        let res = match otel_http::send_client_request(
+        let request = otel_http::send_client_request(
             request_builder,
             headers,
             ClientRequestOptions {
@@ -242,9 +247,12 @@ impl Router {
                 route: Some(route),
                 request_phase: Some("inference"),
             },
-        )
-        .await
-        {
+        );
+        let sent = match probe.as_mut() {
+            Some((worker, admission)) => self.await_stream_start(worker, admission, request).await,
+            None => request.await,
+        };
+        let res = match sent {
             Ok(res) => res,
             Err(e) => {
                 if let Some(attempt) = &kv_attempt {
@@ -658,7 +666,7 @@ impl Router {
         // Send request
         let traffic = UserTraffic::begin(worker.as_ref());
         let mut streaming_producer = None;
-        let response = match otel_http::send_client_request(
+        let request = otel_http::send_client_request(
             request_builder,
             headers,
             ClientRequestOptions {
@@ -668,9 +676,14 @@ impl Router {
                 request_phase: Some("inference"),
             },
         )
-        .instrument(dispatch_span(decision_trace.as_ref()))
-        .await
-        {
+        .instrument(dispatch_span(decision_trace.as_ref()));
+        let sent = if is_stream {
+            self.await_stream_start(&worker, &mut admission, request)
+                .await
+        } else {
+            request.await
+        };
+        let response = match sent {
             Ok(response) => {
                 let status = response.status();
                 let kv_attempt = load.response_observation(

@@ -222,8 +222,8 @@ impl GrpcStreamTask {
         self
     }
 
-    /// Resolves once the producer has queued an error frame and stopped.
-    /// Stays pending for a stream that finishes cleanly.
+    /// Resolves once the stream has failed. The error frame follows in the
+    /// response body. Stays pending for a stream that finishes cleanly.
     pub(crate) fn failure(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
         let outcome = self.outcome();
         async move {
@@ -233,8 +233,8 @@ impl GrpcStreamTask {
         }
     }
 
-    /// Resolves once the producer stops: `true` if it queued an error frame,
-    /// `false` if it finished cleanly or was dropped.
+    /// `true` once the stream has failed (its error frame follows in the body),
+    /// `false` once the producer finished cleanly or was dropped.
     pub(crate) fn outcome(&self) -> impl std::future::Future<Output = bool> + Send + 'static {
         let failed = self.failed.clone();
         async move {
@@ -245,8 +245,8 @@ impl GrpcStreamTask {
         }
     }
 
-    /// Whether the producer has queued an error frame. Settled by the time the
-    /// body ends, because the producer sets it before closing the body.
+    /// Whether the stream failed. The producer sets this before it queues the
+    /// frame that reports the failure.
     pub(crate) fn has_failed(&self) -> bool {
         self.failed.as_ref().is_some_and(|failed| *failed.borrow())
     }
@@ -753,6 +753,8 @@ async fn stream_openai(
     let (tx, rx) = mpsc::unbounded_channel::<Result<String, std::io::Error>>();
     let (mut producer_output_frame, output_frame) = output_frame_tracking();
     let (failed_tx, failed_rx) = watch::channel(false);
+    // Set before the frame that reports the failure is queued, so a reader of
+    // that frame already sees it.
     let producer = tokio::spawn(async move {
         let finished = async {
             let mut detok = tok
@@ -789,6 +791,7 @@ async fn stream_openai(
                                     if let Some(observer) = &observer {
                                         observer.record_error();
                                     }
+                                    failed_tx.send_replace(true);
                                     let _ = send_stream_chunk(
                                         &tx,
                                         &mut producer_output_frame,
@@ -801,6 +804,9 @@ async fn stream_openai(
                                     return false;
                                 }
                             };
+                        if finish.as_deref() == Some("abort") {
+                            failed_tx.send_replace(true);
+                        }
                         let generated_output = has_generated_output(&msg, &text);
                         if !first_token_logged && !text.is_empty() {
                             stages["first_token_ms"] =
@@ -890,6 +896,7 @@ async fn stream_openai(
                         if let Some(observer) = &observer {
                             observer.record_error();
                         }
+                        failed_tx.send_replace(true);
                         let _ = send_stream_chunk(
                             &tx,
                             &mut producer_output_frame,
@@ -906,6 +913,7 @@ async fn stream_openai(
             if let Some(observer) = &observer {
                 observer.record_error();
             }
+            failed_tx.send_replace(true);
             let _ = send_stream_chunk(
                 &tx,
                 &mut producer_output_frame,

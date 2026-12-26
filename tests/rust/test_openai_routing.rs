@@ -480,6 +480,8 @@ const STREAM_COMPLETES: u8 = 0;
 const STREAM_STALLS: u8 = 1;
 /// Headers and one frame arrive, then the body read fails.
 const STREAM_ERRORS: u8 = 2;
+/// One frame every 100 ms, without end.
+const STREAM_DRIPS: u8 = 3;
 
 /// Upstream whose status, response delay and stream ending tests change at
 /// run time.
@@ -513,6 +515,13 @@ async fn scripted_upstream() -> ScriptedUpstream {
                         STREAM_STALLS => Body::from_stream(futures::stream::pending::<
                             Result<axum::body::Bytes, std::io::Error>,
                         >()),
+                        STREAM_DRIPS => {
+                            Body::from_stream(futures::stream::unfold((), |()| async {
+                                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                                let frame = axum::body::Bytes::from_static(b"data: {}\n\n");
+                                Some((Ok::<_, std::io::Error>(frame), ()))
+                            }))
+                        }
                         // An error as the very first frame aborts the
                         // connection before the headers; send one frame first.
                         STREAM_ERRORS => {
@@ -713,6 +722,77 @@ async fn test_openai_router_stalled_streaming_probe_keeps_half_open() {
     );
     assert_eq!(first.status(), StatusCode::OK);
     assert_eq!(second.status(), StatusCode::OK);
+}
+
+/// A stalled probe does not hold the slot until the request times out: after
+/// one open period with no output, or with no response head at all, it fails
+/// and the circuit reopens.
+#[tokio::test]
+async fn test_openai_router_silent_streaming_probe_reopens_circuit() {
+    use std::sync::atomic::Ordering;
+    for no_head in [false, true] {
+        let upstream = scripted_upstream().await;
+        let router = Arc::new(half_open_router(&upstream).await);
+        upstream.stream_mode.store(STREAM_STALLS, Ordering::SeqCst);
+        if no_head {
+            upstream.delay_ms.store(60_000, Ordering::SeqCst);
+        }
+
+        let probe = {
+            let router = router.clone();
+            tokio::spawn(async move {
+                let response = router
+                    .route_chat(None, &streaming_chat_request(), None)
+                    .await;
+                body_text(response).await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        let refused = router
+            .route_chat(None, &create_minimal_chat_request(), None)
+            .await;
+        assert_eq!(body_text(refused).await, PROBE_IN_FLIGHT);
+        tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+        let refused = router
+            .route_chat(None, &create_minimal_chat_request(), None)
+            .await;
+        assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body_text(refused).await, "Circuit breaker open");
+        assert!(!probe.is_finished(), "the client is still waiting");
+        probe.abort();
+    }
+}
+
+/// A probe whose stream still flows after one open period closes the circuit
+/// without ending.
+#[tokio::test]
+async fn test_openai_router_long_streaming_probe_closes_circuit_at_the_limit() {
+    use futures::StreamExt;
+    use std::sync::atomic::Ordering;
+    let upstream = scripted_upstream().await;
+    let router = half_open_router(&upstream).await;
+    upstream.stream_mode.store(STREAM_DRIPS, Ordering::SeqCst);
+
+    let probe = router
+        .route_chat(None, &streaming_chat_request(), None)
+        .await;
+    let mut probe = probe.into_body().into_data_stream();
+    let request = create_minimal_chat_request();
+    assert!(probe.next().await.unwrap().is_ok());
+    let refused = router.route_chat(None, &request, None).await;
+    assert_eq!(body_text(refused).await, PROBE_IN_FLIGHT);
+
+    let end = tokio::time::Instant::now() + std::time::Duration::from_millis(1300);
+    while tokio::time::Instant::now() < end {
+        assert!(probe.next().await.unwrap().is_ok());
+    }
+    let (first, second) = tokio::join!(
+        router.route_chat(None, &request, None),
+        router.route_chat(None, &request, None)
+    );
+    assert_eq!(first.status(), StatusCode::OK);
+    assert_eq!(second.status(), StatusCode::OK);
+    assert!(probe.next().await.unwrap().is_ok(), "the stream goes on");
 }
 
 /// A 200 whose stream fails mid-body is a failed probe: the circuit reopens.

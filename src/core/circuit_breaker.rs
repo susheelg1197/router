@@ -1,5 +1,8 @@
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tracing::info;
 
@@ -97,6 +100,57 @@ impl Drop for CircuitAdmission {
     }
 }
 
+/// Bounds how long a streaming half-open probe stays undecided once its stream
+/// has begun. A long answer or a stalled worker would otherwise hold the probe
+/// slot until the stream ends or the request times out.
+///
+/// The probe passes on the first chunk that arrives a full limit after the
+/// start, and fails after a full limit with no chunk, so it is decided in under
+/// twice the limit while the stream is read. A client that stops reading hides
+/// what the worker does: a chunk read after such a pause decides nothing, and
+/// the breaker takes the slot back after twice the limit.
+#[derive(Debug)]
+pub struct ProbeLimit {
+    limit: Duration,
+    started: tokio::time::Instant,
+    silence: Pin<Box<tokio::time::Sleep>>,
+}
+
+/// What a chunk says about a [`ProbeLimit`].
+#[derive(Debug, PartialEq, Eq)]
+pub enum ProbeChunk {
+    /// The stream is younger than the limit.
+    Undecided,
+    /// The stream has been producing for the whole limit: a success.
+    Passed,
+    /// Nobody read the stream for the whole limit, so the chunk may be old:
+    /// free the slot with no outcome.
+    Unknown,
+}
+
+impl ProbeLimit {
+    /// Call when a chunk arrives.
+    pub fn on_chunk(&mut self) -> ProbeChunk {
+        let now = tokio::time::Instant::now();
+        // Set a full limit after the last chunk; a stream that is being read
+        // fails at that point instead.
+        if now > self.silence.deadline() {
+            return ProbeChunk::Unknown;
+        }
+        self.silence.as_mut().reset(now + self.limit);
+        if now.duration_since(self.started) >= self.limit {
+            ProbeChunk::Passed
+        } else {
+            ProbeChunk::Undecided
+        }
+    }
+
+    /// Ready once no chunk has arrived for the whole limit, a failed probe.
+    pub fn poll_silent(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        self.silence.as_mut().poll(cx)
+    }
+}
+
 /// Circuit breaker implementation
 #[derive(Debug)]
 pub struct CircuitBreaker {
@@ -107,6 +161,8 @@ pub struct CircuitBreaker {
     /// Token of the request holding the half-open probe slot; 0 when free.
     probe_slot: Arc<AtomicU64>,
     next_probe_token: Arc<AtomicU64>,
+    /// The probe token whose stream has begun, and when it loses the slot.
+    probe_lease: Arc<RwLock<Option<(u64, tokio::time::Instant)>>>,
     consecutive_failures: Arc<AtomicU32>,
     consecutive_successes: Arc<AtomicU32>,
     total_failures: Arc<AtomicU64>,
@@ -129,6 +185,7 @@ impl CircuitBreaker {
             epoch: Arc::new(AtomicU64::new(0)),
             probe_slot: Arc::new(AtomicU64::new(0)),
             next_probe_token: Arc::new(AtomicU64::new(1)),
+            probe_lease: Arc::new(RwLock::new(None)),
             consecutive_failures: Arc::new(AtomicU32::new(0)),
             consecutive_successes: Arc::new(AtomicU32::new(0)),
             total_failures: Arc::new(AtomicU64::new(0)),
@@ -172,7 +229,7 @@ impl CircuitBreaker {
             CircuitState::Closed => true,
             CircuitState::Open => false,
             // Half-open admits one probe at a time.
-            CircuitState::HalfOpen => self.probe_slot.load(Ordering::Acquire) == 0,
+            CircuitState::HalfOpen => self.reclaimable_slot().is_some(),
         }
     }
 
@@ -193,9 +250,19 @@ impl CircuitBreaker {
             CircuitState::Closed => Some(CircuitAdmission { epoch, probe: None }),
             CircuitState::Open => None,
             CircuitState::HalfOpen => {
+                let free = self.reclaimable_slot()?;
                 let token = self.next_probe_token.fetch_add(1, Ordering::Relaxed);
-                self.probe_slot
-                    .compare_exchange(0, token, Ordering::AcqRel, Ordering::Acquire)
+                let claim = |free| {
+                    self.probe_slot.compare_exchange(
+                        free,
+                        token,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                };
+                claim(free)
+                    // The expired stream may have freed the slot itself.
+                    .or_else(|found| if found == 0 { claim(0) } else { Err(found) })
                     .ok()
                     .map(|_| CircuitAdmission {
                         epoch,
@@ -203,6 +270,57 @@ impl CircuitBreaker {
                     })
             }
         }
+    }
+
+    /// Wait for the response to a streaming request. If it is the half-open
+    /// probe and gets no response within one open period, hand its admission to
+    /// `fail` and keep waiting: only the outcome is settled early.
+    pub async fn await_stream_start<F: Future>(
+        &self,
+        admission: &mut Option<CircuitAdmission>,
+        response: F,
+        fail: impl FnOnce(CircuitAdmission),
+    ) -> F::Output {
+        let mut response = std::pin::pin!(response);
+        if admission.as_ref().is_some_and(CircuitAdmission::is_probe) {
+            tokio::select! {
+                biased;
+                response = &mut response => return response,
+                _ = tokio::time::sleep(self.config.timeout_duration) => {}
+            }
+            if let Some(admission) = admission.take() {
+                fail(admission);
+            }
+        }
+        response.await
+    }
+
+    /// Start the limit, one open period, for a probe whose stream has begun.
+    /// `None` if `admission` is not a probe.
+    pub fn probe_limit(&self, admission: &CircuitAdmission) -> Option<ProbeLimit> {
+        let (_, token) = admission.probe.as_ref()?;
+        let limit = self.config.timeout_duration;
+        let started = tokio::time::Instant::now();
+        *self.probe_lease.write().unwrap() = Some((*token, started + 2 * limit));
+        Some(ProbeLimit {
+            limit,
+            started,
+            silence: Box::pin(tokio::time::sleep(limit)),
+        })
+    }
+
+    /// The probe slot's value if a new probe may take it: 0 when free, or the
+    /// token of a stream that is past its lease. That stream was not read, or it
+    /// would be decided by now; its token is stale once replaced.
+    fn reclaimable_slot(&self) -> Option<u64> {
+        let held = self.probe_slot.load(Ordering::Acquire);
+        let expired = || {
+            self.probe_lease
+                .read()
+                .unwrap()
+                .is_some_and(|(token, end)| token == held && tokio::time::Instant::now() >= end)
+        };
+        (held == 0 || expired()).then_some(held)
     }
 
     /// Record the outcome of an admitted request, then free its admission.
@@ -485,6 +603,7 @@ impl Clone for CircuitBreaker {
             epoch: Arc::clone(&self.epoch),
             probe_slot: Arc::clone(&self.probe_slot),
             next_probe_token: Arc::clone(&self.next_probe_token),
+            probe_lease: Arc::clone(&self.probe_lease),
             consecutive_failures: Arc::clone(&self.consecutive_failures),
             consecutive_successes: Arc::clone(&self.consecutive_successes),
             total_failures: Arc::clone(&self.total_failures),

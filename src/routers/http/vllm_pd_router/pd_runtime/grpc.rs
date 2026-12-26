@@ -359,7 +359,7 @@ impl PdRuntime {
                     return fail(response, false);
                 }
                 // D's stream can fail after it opened, while P is still
-                // running. Its error frame is already queued in `response`.
+                // running. Its error frame reaches the client in `response`.
                 let decode_failed = async {
                     match decode_failed {
                         Some(failed) => failed.await,
